@@ -1,0 +1,376 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+  schedule:
+    # Daily at 03:17 UTC; builds only when upstream published a new release.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'PgBouncer version (X.Y.Z) or latest'
+        required: true
+        default: latest
+        type: string
+      force:
+        description: 'Rebuild and overwrite tags even if the version tag already exists'
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: pgbouncer-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image: ${{ steps.resolve.outputs.image }}
+      version: ${{ steps.resolve.outputs.version }}
+      sha256: ${{ steps.resolve.outputs.sha256 }}
+      release: ${{ steps.resolve.outputs.release }}
+      is_latest: ${{ steps.resolve.outputs.is_latest }}
+      date: ${{ steps.resolve.outputs.date }}
+    steps:
+      - name: Resolve upstream release and GHCR state
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          REQUESTED_VERSION: ${{ inputs.version || 'latest' }}
+          FORCE: ${{ inputs.force || 'false' }}
+          PACKAGE_IMAGE: ${{ vars.PGBOUNCER_IMAGE || format('ghcr.io/{0}', github.repository) }}
+        run: |
+          set -euo pipefail
+
+          api=https://api.github.com/repos/pgbouncer/pgbouncer
+          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json')
+
+          parse_tag() {
+            printf '%s' "$1" | sed -nE 's/^pgbouncer_([0-9]+)_([0-9]+)_([0-9]+)$/\1.\2.\3/p'
+          }
+
+          latest_json=$(curl -fsSL "${auth[@]}" "${api}/releases/latest")
+          latest_tag=$(printf '%s' "$latest_json" | jq -r '.tag_name')
+          latest_version=$(parse_tag "$latest_tag")
+          if [ -z "$latest_version" ]; then
+            echo "::error::cannot parse upstream release tag '$latest_tag'"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            version="${REF_NAME#v}"
+          elif [ "$REQUESTED_VERSION" != "latest" ]; then
+            version="$REQUESTED_VERSION"
+          else
+            version="$latest_version"
+          fi
+
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::invalid PgBouncer version '$version'; expected X.Y.Z"
+            exit 1
+          fi
+
+          release_tag="pgbouncer_$(printf '%s' "$version" | tr '.' '_')"
+          release_json=$(curl -fsSL "${auth[@]}" "${api}/releases/tags/${release_tag}") || {
+            echo "::error::upstream release $release_tag not found"
+            exit 1
+          }
+
+          parsed_version=$(parse_tag "$(printf '%s' "$release_json" | jq -r '.tag_name')")
+          if [ "$parsed_version" != "$version" ]; then
+            echo "::error::release tag/version mismatch for $version"
+            exit 1
+          fi
+
+          asset_name="pgbouncer-${version}.tar.gz"
+          asset_json=$(printf '%s' "$release_json" \
+            | jq -c --arg name "$asset_name" '.assets[] | select(.name == $name)')
+          if [ -z "$asset_json" ]; then
+            echo "::error::release asset $asset_name not found"
+            exit 1
+          fi
+
+          sha256=$(printf '%s' "$asset_json" | jq -r '.digest // empty' | sed 's/^sha256://')
+          if ! printf '%s' "$sha256" | grep -Eq '^[0-9a-f]{64}$'; then
+            # Older releases may not have the digest field; hash the asset itself.
+            asset_api=$(printf '%s' "$asset_json" | jq -r '.url')
+            tmp_asset=$(mktemp)
+            curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H 'Accept: application/octet-stream' \
+              -o "$tmp_asset" "$asset_api"
+            sha256=$(sha256sum "$tmp_asset" | cut -d' ' -f1)
+            rm -f "$tmp_asset"
+          fi
+          if ! printf '%s' "$sha256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::cannot determine sha256 for $asset_name"
+            exit 1
+          fi
+
+          image=$(printf '%s' "$PACKAGE_IMAGE" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+          is_latest=false
+          if [ "$version" = "$latest_version" ]; then is_latest=true; fi
+
+          exists=false
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            if docker manifest inspect "${image}:${version}" >/dev/null 2>&1; then
+              exists=true
+            fi
+          fi
+
+          release=false
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            if [ "$exists" = false ] || [ "$FORCE" = true ]; then
+              release=true
+            fi
+          fi
+
+          date=$(date -u +%Y%m%d)
+
+          {
+            echo "image=$image"
+            echo "version=$version"
+            echo "sha256=$sha256"
+            echo "release=$release"
+            echo "is_latest=$is_latest"
+            echo "date=$date"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "image=${image}"
+          echo "version=${version}"
+          echo "sha256=${sha256}"
+          echo "release=${release}"
+          echo "is_latest=${is_latest}"
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: prepare
+    if: >-
+      github.event_name == 'pull_request' ||
+      needs.prepare.outputs.release == 'true' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-26.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-26.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            PGBOUNCER_VERSION=${{ needs.prepare.outputs.version }}
+            PGBOUNCER_SHA256=${{ needs.prepare.outputs.sha256 }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          # Keep each per-platform push a single manifest. Provenance/SBOM
+          # attestations add unknown/unknown entries that would be carried
+          # into (or duplicated in) the merged multi-arch index.
+          provenance: false
+          sbom: false
+          outputs: ${{ github.event_name == 'pull_request' && 'type=docker' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.prepare.outputs.image) }}
+          tags: ${{ github.event_name == 'pull_request' && format('pgbouncer:pr-{0}', matrix.arch) || '' }}
+          cache-from: type=gha,scope=pgbouncer-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=pgbouncer-${{ matrix.arch }}
+
+      - name: Smoke test
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IMAGE_REF: ${{ github.event_name == 'pull_request' && format('pgbouncer:pr-{0}', matrix.arch) || format('{0}@{1}', needs.prepare.outputs.image, steps.build.outputs.digest) }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            pulled=false
+            for _ in 1 2 3; do
+              if docker pull "$IMAGE_REF"; then pulled=true; break; fi
+              sleep 5
+            done
+            if [ "$pulled" != true ]; then
+              echo "::error::could not pull ${IMAGE_REF}"
+              exit 1
+            fi
+          fi
+
+          test "$(docker run --rm --entrypoint /usr/bin/id "$IMAGE_REF" -u)" = "70"
+          docker run --rm --user 70:70 --entrypoint /opt/pgbouncer/pgbouncer "$IMAGE_REF" --version
+
+          cid=""
+          cleanup() {
+            if [ -n "$cid" ]; then docker rm -f "$cid" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+
+          wait_for_listen() {
+            for _ in $(seq 1 30); do
+              if [ "$(docker inspect -f '{{.State.Running}}' "$cid" 2>/dev/null || echo false)" != "true" ]; then
+                echo "container stopped before listening"
+                docker logs "$cid" 2>&1 || true
+                return 1
+              fi
+              if docker logs "$cid" 2>&1 | grep -qi 'listening on'; then
+                echo "PgBouncer is listening"
+                docker logs "$cid" 2>&1 | tail -n 5
+                return 0
+              fi
+              sleep 0.5
+            done
+            echo "timed out waiting for PgBouncer to listen"
+            docker logs "$cid" 2>&1 || true
+            return 1
+          }
+
+          # Config-file mode: same invocation style as the k3s deployment.
+          cid=$(docker run -d --name pgbouncer-smoke-config \
+            --read-only --user 70:70 --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint /opt/pgbouncer/pgbouncer \
+            -v "${GITHUB_WORKSPACE}/ci/pgbouncer-smoke.ini:/etc/pgbouncer/pgbouncer.ini:ro" \
+            "$IMAGE_REF" /etc/pgbouncer/pgbouncer.ini)
+          wait_for_listen
+          docker rm -f "$cid" >/dev/null
+          cid=""
+
+          # Environment mode: community-compatible DATABASES_*/PGBOUNCER_* vars.
+          cid=$(docker run -d --name pgbouncer-smoke-env \
+            --read-only --tmpfs /tmp:rw,noexec,nosuid,size=1m \
+            --user 70:70 --cap-drop ALL --security-opt no-new-privileges \
+            -e PGBOUNCER_CONFIG_FILE=/tmp/pgbouncer.ini \
+            -e DATABASES_RAW='* = host=127.0.0.1 port=5432' \
+            -e PGBOUNCER_LISTEN_PORT=16432 \
+            -e PGBOUNCER_UNIX_SOCKET_DIR= \
+            "$IMAGE_REF")
+          wait_for_listen
+          docker rm -f "$cid" >/dev/null
+          cid=""
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          digest='${{ steps.build.outputs.digest }}'
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish tags
+    needs: [prepare, build]
+    if: >-
+      github.event_name != 'pull_request' &&
+      (needs.prepare.outputs.release == 'true' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.prepare.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.version }},enable=${{ needs.prepare.outputs.release }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.version }},enable=${{ needs.prepare.outputs.release }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.version }},enable=${{ needs.prepare.outputs.release }}
+            type=raw,value=${{ needs.prepare.outputs.version }}-${{ needs.prepare.outputs.date }},enable=${{ needs.prepare.outputs.release }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.release == 'true' && needs.prepare.outputs.is_latest == 'true' }}
+            type=raw,value=edge,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Create multi-arch tags
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          TAGS_JSON: ${{ steps.meta.outputs.json }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t tags < <(jq -r '.tags[]' <<<"$TAGS_JSON")
+          if [ "${#tags[@]}" -eq 0 ]; then
+            echo "::error::no tags were computed"
+            exit 1
+          fi
+
+          refs=()
+          for file in /tmp/digests/*; do
+            [ -e "$file" ] || { echo "::error::no per-platform digests found"; exit 1; }
+            refs+=("${IMAGE}@sha256:$(basename "$file")")
+          done
+
+          args=()
+          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+
+          printf 'Publishing:\n'
+          printf '  %s\n' "${tags[@]}"
+          docker buildx imagetools create "${args[@]}" "${refs[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
