@@ -6,7 +6,7 @@
 ARG PGBOUNCER_VERSION=1.26.1
 ARG PGBOUNCER_SHA256=00886a2994b4844cd37110970df777772cfc42a74c400522c82fba509a3f42d9
 
-FROM alpine:3.24 AS build
+FROM alpine:3.25 AS build
 
 ARG PGBOUNCER_VERSION
 ARG PGBOUNCER_SHA256
@@ -46,7 +46,7 @@ RUN set -eux; \
     strip build/pgbouncer; \
     build/pgbouncer --version
 
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 
 ARG PGBOUNCER_VERSION
 
